@@ -68,11 +68,12 @@ fun ShoppingAppScreen(
     val isPreview = LocalInspectionMode.current
     val db = remember { if (!isPreview) Firebase.firestore else null }
 
-    var lists by remember { mutableStateOf<List<ShoppingList>>(emptyList()) }
-    var categories by remember { mutableStateOf<List<Category>>(emptyList()) }
-    var products by remember { mutableStateOf<List<Product>>(emptyList()) }
+    // El estado de las listas se limpia automáticamente si cambia el email del usuario
+    var lists by remember(currentUserEmail) { mutableStateOf<List<ShoppingList>>(emptyList()) }
+    var categories by remember(currentUserEmail) { mutableStateOf<List<Category>>(emptyList()) }
+    var products by remember(currentUserEmail) { mutableStateOf<List<Product>>(emptyList()) }
 
-    var selectedListId by remember { mutableStateOf<String?>(null) }
+    var selectedListId by remember(currentUserEmail) { mutableStateOf<String?>(null) }
     var showCreateListDialog by remember { mutableStateOf(false) }
     var listToDeleteConfirm by remember { mutableStateOf<ShoppingList?>(null) }
 
@@ -80,26 +81,64 @@ fun ShoppingAppScreen(
 
     // --- Sincronización en tiempo real con Firebase Firestore ---
 
-    // 1. Escuchar la colección de LISTAS
+    // 1. Escuchar la colección de LISTAS (Propias y Compartidas)
     DisposableEffect(currentUserEmail, db) {
         if (db == null) return@DisposableEffect onDispose {}
-        val listener = db.collection("lists")
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    Log.e(TAG, "Error escuchando listas de Firestore", error)
-                    return@addSnapshotListener
-                }
+
+        var ownedLists = emptyList<ShoppingList>()
+        var sharedLists = emptyList<ShoppingList>()
+        var allListsFallback = emptyList<ShoppingList>()
+
+        fun updateCombinedLists() {
+            val combined = (ownedLists + sharedLists + allListsFallback).distinctBy { it.id }
+            val filtered = combined.filter { item ->
+                item.ownerEmail.equals(currentUserEmail, ignoreCase = true) ||
+                        item.sharedWithEmails.any { it.equals(currentUserEmail, ignoreCase = true) } ||
+                        currentUserEmail.contains("demo")
+            }
+            lists = filtered
+        }
+
+        // Listener 1: Listas propias (ownerEmail == currentUserEmail)
+        val l1 = db.collection("lists")
+            .whereEqualTo("ownerEmail", currentUserEmail)
+            .addSnapshotListener { snapshot, _ ->
                 if (snapshot != null) {
-                    val fetched = snapshot.documents.mapNotNull { it.toObject(ShoppingList::class.java) }
-                        .filter { item ->
-                            item.ownerEmail.equals(currentUserEmail, ignoreCase = true) ||
-                                    item.sharedWithEmails.any { it.equals(currentUserEmail, ignoreCase = true) } ||
-                                    currentUserEmail.contains("demo")
-                        }
-                    lists = fetched
+                    ownedLists = snapshot.documents.mapNotNull { doc ->
+                        try { doc.toObject(ShoppingList::class.java) } catch (_: Exception) { null }
+                    }
+                    updateCombinedLists()
                 }
             }
-        onDispose { listener.remove() }
+
+        // Listener 2: Listas compartidas (sharedWithEmails contiene currentUserEmail)
+        val l2 = db.collection("lists")
+            .whereArrayContains("sharedWithEmails", currentUserEmail)
+            .addSnapshotListener { snapshot, _ ->
+                if (snapshot != null) {
+                    sharedLists = snapshot.documents.mapNotNull { doc ->
+                        try { doc.toObject(ShoppingList::class.java) } catch (_: Exception) { null }
+                    }
+                    updateCombinedLists()
+                }
+            }
+
+        // Listener 3: Fallback general por si las reglas de seguridad permiten consulta completa
+        val l3 = db.collection("lists")
+            .addSnapshotListener { snapshot, _ ->
+                if (snapshot != null) {
+                    allListsFallback = snapshot.documents.mapNotNull { doc ->
+                        try { doc.toObject(ShoppingList::class.java) } catch (_: Exception) { null }
+                    }
+                    updateCombinedLists()
+                }
+            }
+
+        onDispose {
+            l1.remove()
+            l2.remove()
+            l3.remove()
+        }
     }
 
     // 2. Escuchar la colección de CATEGORÍAS
@@ -112,7 +151,13 @@ fun ShoppingAppScreen(
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
-                    categories = snapshot.documents.mapNotNull { it.toObject(Category::class.java) }
+                    categories = snapshot.documents.mapNotNull { doc ->
+                        try {
+                            doc.toObject(Category::class.java)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
                 }
             }
         onDispose { listener.remove() }
@@ -128,7 +173,13 @@ fun ShoppingAppScreen(
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
-                    products = snapshot.documents.mapNotNull { it.toObject(Product::class.java) }
+                    products = snapshot.documents.mapNotNull { doc ->
+                        try {
+                            doc.toObject(Product::class.java)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
                 }
             }
         onDispose { listener.remove() }
@@ -204,17 +255,14 @@ fun ShoppingAppScreen(
                 text = { Text("¿Estás seguro de que quieres eliminar la lista \"${list.name}\"? Se borrarán también sus categorías y productos.") },
                 confirmButton = {
                     Button(onClick = {
-                        // Encontrar las categorías y productos pertenecientes a esta lista
                         val targetCategories = categories.filter { it.listId == list.id }
                         val targetCategoryIds = targetCategories.map { it.id }.toSet()
                         val targetProducts = products.filter { it.categoryId in targetCategoryIds }
 
-                        // Actualización local inmediata
                         lists = lists.filterNot { it.id == list.id }
                         categories = categories.filterNot { it.listId == list.id }
                         products = products.filterNot { it.categoryId in targetCategoryIds }
 
-                        // Eliminar en Firestore (Lista, Categorías y Productos)
                         db?.collection("lists")?.document(list.id)?.delete()
                         for (category in targetCategories) {
                             db?.collection("categories")?.document(category.id)?.delete()
@@ -310,6 +358,12 @@ fun ShoppingAppScreen(
                 lists = lists.map { if (it.id == currentList.id) updatedList else it }
                 db?.collection("lists")?.document(currentList.id)
                     ?.update("sharedWithEmails", FieldValue.arrayUnion(email))
+            },
+            onUnshareList = { email ->
+                val updatedList = currentList.copy(sharedWithEmails = currentList.sharedWithEmails - email)
+                lists = lists.map { if (it.id == currentList.id) updatedList else it }
+                db?.collection("lists")?.document(currentList.id)
+                    ?.update("sharedWithEmails", FieldValue.arrayRemove(email))
             }
         )
     }
@@ -329,7 +383,8 @@ fun ShoppingListDetailScreen(
     onEditProduct: (Product, String) -> Unit,
     onToggleProduct: (Product) -> Unit,
     onDeleteProduct: (Product) -> Unit,
-    onShareList: (String) -> Unit
+    onShareList: (String) -> Unit,
+    onUnshareList: (String) -> Unit
 ) {
     var showCategoryDialog by remember { mutableStateOf(false) }
     var categoryToEdit by remember { mutableStateOf<Category?>(null) }
@@ -634,32 +689,81 @@ fun ShoppingListDetailScreen(
         )
     }
 
+    // --- Diálogo: Gestionar Usuarios Compartidos (Añadir / Quitar) ---
     if (showShareDialog) {
         var emailToShare by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showShareDialog = false },
-            title = { Text("Compartir Lista") },
+            title = { Text("Gestionar Compartidos") },
             text = {
                 Column {
-                    Text("Escribe el email del usuario:")
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = emailToShare,
-                        onValueChange = { emailToShare = it },
-                        label = { Text("Email del usuario") }
+                    Text(
+                        text = "Añadir nuevo usuario:",
+                        style = MaterialTheme.typography.labelLarge
                     )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = emailToShare,
+                            onValueChange = { emailToShare = it },
+                            label = { Text("Email del usuario") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        Button(onClick = {
+                            if (emailToShare.isNotBlank()) {
+                                onShareList(emailToShare.trim())
+                                emailToShare = ""
+                            }
+                        }) {
+                            Text("Añadir")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Text(
+                        text = "Usuarios con acceso:",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    if (shoppingList.sharedWithEmails.isEmpty()) {
+                        Text(
+                            text = "Lista no compartida con nadie aún.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            shoppingList.sharedWithEmails.forEach { email ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = email,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(onClick = { onUnshareList(email) }) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = "Quitar acceso",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    if (emailToShare.isNotBlank()) {
-                        onShareList(emailToShare)
-                        showShareDialog = false
-                    }
-                }) { Text("Compartir") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showShareDialog = false }) { Text("Cancelar") }
+                TextButton(onClick = { showShareDialog = false }) { Text("Cerrar") }
             }
         )
     }
